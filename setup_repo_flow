@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# setup_repo_flow — configure branch rulesets and optional check-source-branch workflow
+#
+# Usage:
+#   setup_repo_flow <owner/repo>              # full setup
+#   setup_repo_flow <owner/repo> --rulesets   # only rulesets, skip workflow
+#   setup_repo_flow <owner/repo> --checks     # only add required_status_checks (after workflow is in master)
+#
+# Idempotent — safe to run multiple times.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+WORKFLOW_SOURCE="${SCRIPT_DIR}/.github/workflows/check-source-branch.yml"
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
+log()  { echo -e "${GREEN}$1${NC}"; }
+warn() { echo -e "${YELLOW}$1${NC}"; }
+err()  { echo -e "${RED}$1${NC}" >&2; }
+
+check_deps() {
+  if ! command -v gh &>/dev/null; then err "gh not found"; exit 1; fi
+  if ! gh auth status 2>/dev/null; then err "gh not authenticated"; exit 1; fi
+}
+
+re_ruleset() {
+  local repo="$1" name="$2" data="$3"
+  local existing_id
+  existing_id=$(gh api "repos/${repo}/rulesets" --jq ".[] | select(.name==\"${name}\") | .id" 2>/dev/null || true)
+  if [[ -n "$existing_id" ]]; then
+    log "  Updating ruleset: ${name}"
+    echo "$data" | gh api "repos/${repo}/rulesets/${existing_id}" --method PUT --input - > /dev/null
+  else
+    log "  Creating ruleset: ${name}"
+    echo "$data" | gh api "repos/${repo}/rulesets" --input - > /dev/null
+  fi
+}
+
+repo_default_branch() {
+  gh api "repos/$1" --jq '.default_branch'
+}
+
+file_exists_in_ref() {
+  local repo="$1" path="$2" ref="$3"
+  gh api "repos/${repo}/contents/${path}?ref=${ref}" --jq '.type' 2>/dev/null | grep -q "file"
+}
+
+workflow_has_run() {
+  local repo="$1"
+  gh api "repos/${repo}/actions/workflows" --jq ".workflows[] | select(.path == \".github/workflows/check-source-branch.yml\") | .id" 2>/dev/null | grep -q .
+}
+
+# ── Rulesets ──────────────────────────────────────────────────────────
+
+setup_rulesets() {
+  local repo="$1" default_branch
+  default_branch=$(repo_default_branch "$repo")
+
+  log "[1/2] Configuring rulesets for ${repo}..."
+
+  re_ruleset "$repo" "Master - merge commits only" '{
+    "name": "Master - merge commits only",
+    "enforcement": "active",
+    "target": "branch",
+    "conditions": {
+      "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+    },
+    "rules": [
+      { "type": "deletion" },
+      { "type": "non_fast_forward" },
+      {
+        "type": "pull_request",
+        "parameters": {
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "require_code_owner_review": false,
+          "require_last_push_approval": false,
+          "required_review_thread_resolution": false,
+          "required_reviewers": [],
+          "allowed_merge_methods": ["merge"]
+        }
+      }
+    ]
+  }'
+
+  re_ruleset "$repo" "Release branches - squash only" '{
+    "name": "Release branches - squash only",
+    "enforcement": "active",
+    "target": "branch",
+    "conditions": {
+      "ref_name": { "include": ["refs/heads/v*"], "exclude": [] }
+    },
+    "rules": [
+      { "type": "deletion" },
+      { "type": "non_fast_forward" },
+      {
+        "type": "pull_request",
+        "parameters": {
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "require_code_owner_review": false,
+          "require_last_push_approval": false,
+          "required_review_thread_resolution": false,
+          "required_reviewers": [],
+          "allowed_merge_methods": ["squash"]
+        }
+      }
+    ]
+  }'
+}
+
+# ── Required status checks ───────────────────────────────────────────
+
+setup_checks() {
+  local repo="$1" default_branch
+  default_branch=$(repo_default_branch "$repo")
+
+  log "[2/2] Adding required_status_checks to master ruleset..."
+
+  local master_id
+  master_id=$(gh api "repos/${repo}/rulesets" --jq '.[] | select(.name == "Master - merge commits only") | .id')
+  if [[ -z "$master_id" ]]; then
+    err "  Master ruleset not found. Run without --checks first."
+    exit 1
+  fi
+
+  gh api "repos/${repo}/rulesets/${master_id}" --method PUT --input - > /dev/null <<'RULESET'
+{
+  "name": "Master - merge commits only",
+  "enforcement": "active",
+  "target": "branch",
+  "conditions": {
+    "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+  },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": false,
+        "required_reviewers": [],
+        "allowed_merge_methods": ["merge"]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "required_status_checks": [
+          { "context": "check" }
+        ],
+        "strict_required_status_checks_policy": true
+      }
+    }
+  ]
+}
+RULESET
+}
+
+# ── Workflow bootstrap via system/ branch ───────────────────────────
+
+setup_workflow() {
+  local repo="$1"
+
+  if file_exists_in_ref "$repo" ".github/workflows/check-source-branch.yml" "master"; then
+    log "  Workflow already exists in master."
+    return 0
+  fi
+
+  if workflow_has_run "$repo"; then
+    log "  Workflow already registered. Run with --checks to enable."
+    return 0
+  fi
+
+  if [[ ! -f "$WORKFLOW_SOURCE" ]]; then
+    err "  ${WORKFLOW_SOURCE} not found. Cannot create workflow."
+    exit 1
+  fi
+
+  local branch="system/add-source-check"
+  local content
+  content=$(base64 -w0 < "$WORKFLOW_SOURCE")
+
+  warn "  Workflow missing. Creating branch '${branch}' with PR..."
+
+  gh api "repos/${repo}/git/refs" \
+    -f ref="refs/heads/${branch}" \
+    -f sha="$(gh api "repos/${repo}/git/refs/heads/master" --jq '.object.sha')" \
+    > /dev/null
+
+  gh api "repos/${repo}/contents/.github/workflows/check-source-branch.yml" \
+    --method PUT \
+    -f message="Add check-source-branch workflow" \
+    -f content="$content" \
+    -f branch="$branch" \
+    > /dev/null
+
+  local pr_url
+  pr_url=$(gh api "repos/${repo}/pulls" \
+    -f title="Add check-source-branch workflow" \
+    -f body="Bootstrap required_status_checks. Merge this PR, then run \`setup_repo_flow ${repo} --checks\`" \
+    -f head="${branch}" \
+    -f base="master" \
+    --jq '.html_url')
+
+  log "  PR created: ${pr_url}"
+  warn "  After merge, run: setup_repo_flow ${repo} --checks"
+}
+
+# ── Main ─────────────────────────────────────────────────────────────
+
+main() {
+  check_deps
+
+  local repo="" mode="full"
+  for arg in "$@"; do
+    case "$arg" in
+      --rulesets) mode="rulesets" ;;
+      --checks)   mode="checks" ;;
+      --*)
+        if [[ "$arg" =~ ^-- ]]; then
+          # skip named args before positional
+          :
+        fi
+        ;;
+      *) repo="$arg" ;;
+    esac
+  done
+
+  if [[ -z "$repo" ]]; then
+    err "Usage: $0 <owner/repo> [--rulesets] [--checks]"
+    exit 1
+  fi
+
+  # Validate repo exists
+  gh api "repos/${repo}" > /dev/null
+
+  case "$mode" in
+    rulesets)
+      setup_rulesets "$repo"
+      ;;
+    checks)
+      setup_checks "$repo"
+      ;;
+    full)
+      setup_rulesets "$repo"
+      setup_workflow "$repo"
+      if file_exists_in_ref "$repo" ".github/workflows/check-source-branch.yml" "master" && \
+         ! workflow_has_run "$repo"; then
+        warn "  Workflow file is in master but hasn't run yet."
+        warn "  Push a commit to trigger it, then run: setup_repo_flow ${repo} --checks"
+      fi
+      if file_exists_in_ref "$repo" ".github/workflows/check-source-branch.yml" "master" && \
+         workflow_has_run "$repo"; then
+        setup_checks "$repo"
+      fi
+      ;;
+  esac
+
+  log "Done."
+}
+
+main "$@"
