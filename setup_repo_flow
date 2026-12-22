@@ -5,6 +5,7 @@
 #   setup_repo_flow <owner/repo>              # full setup
 #   setup_repo_flow <owner/repo> --rulesets   # only rulesets, skip workflow
 #   setup_repo_flow <owner/repo> --checks     # only add required_status_checks (after workflow is in master)
+#   setup_repo_flow <owner/repo> --no-strict  # turn off strict_required_status_checks_policy
 #
 # Idempotent — safe to run multiple times.
 
@@ -20,6 +21,7 @@ err()  { echo -e "${RED}$1${NC}" >&2; }
 
 check_deps() {
   if ! command -v gh &>/dev/null; then err "gh not found"; exit 1; fi
+  if ! command -v jq &>/dev/null; then err "jq not found"; exit 1; fi
   if ! gh auth status 2>/dev/null; then err "gh not authenticated"; exit 1; fi
 }
 
@@ -153,12 +155,38 @@ setup_checks() {
         "required_status_checks": [
           { "context": "check" }
         ],
-        "strict_required_status_checks_policy": true
+        "strict_required_status_checks_policy": false
       }
     }
   ]
 }
 RULESET
+}
+
+clear_strict_checks() {
+  local repo="$1" master_id ruleset_file
+
+  log "Turning off strict required status checks for ${repo}..."
+
+  master_id=$(gh api "repos/${repo}/rulesets" --jq '.[] | select(.name == "Master - merge commits only") | .id')
+  if [[ -z "$master_id" ]]; then
+    err "  Master ruleset not found. Run without --no-strict first."
+    exit 1
+  fi
+
+  ruleset_file=$(mktemp)
+  gh api "repos/${repo}/rulesets/${master_id}" > "$ruleset_file"
+  if ! jq -e '.rules[] | select(.type == "required_status_checks")' "$ruleset_file" > /dev/null; then
+    err "  required_status_checks rule not found in the master ruleset."
+    rm -f "$ruleset_file"
+    exit 1
+  fi
+
+  jq '{name, target, enforcement, bypass_actors: (.bypass_actors // []), conditions, rules: [.rules[] | if .type == "required_status_checks" then .parameters.strict_required_status_checks_policy = false else . end]}' "$ruleset_file" > "${ruleset_file}.new"
+  gh api "repos/${repo}/rulesets/${master_id}" --method PUT --input "${ruleset_file}.new" > /dev/null
+  rm -f "$ruleset_file" "${ruleset_file}.new"
+
+  log "  strict_required_status_checks_policy is false."
 }
 
 # ── Workflow bootstrap via system/ branch ───────────────────────────
@@ -219,8 +247,9 @@ main() {
   local repo="" mode="full"
   for arg in "$@"; do
     case "$arg" in
-      --rulesets) mode="rulesets" ;;
-      --checks)   mode="checks" ;;
+      --rulesets)  mode="rulesets" ;;
+      --checks)    mode="checks" ;;
+      --no-strict) mode="no-strict" ;;
       --*)
         if [[ "$arg" =~ ^-- ]]; then
           # skip named args before positional
@@ -232,7 +261,7 @@ main() {
   done
 
   if [[ -z "$repo" ]]; then
-    err "Usage: $0 <owner/repo> [--rulesets] [--checks]"
+    err "Usage: $0 <owner/repo> [--rulesets] [--checks] [--no-strict]"
     exit 1
   fi
 
@@ -245,6 +274,9 @@ main() {
       ;;
     checks)
       setup_checks "$repo"
+      ;;
+    no-strict)
+      clear_strict_checks "$repo"
       ;;
     full)
       setup_rulesets "$repo"
